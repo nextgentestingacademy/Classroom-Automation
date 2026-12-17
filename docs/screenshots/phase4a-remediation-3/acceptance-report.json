@@ -1,0 +1,15 @@
+{
+  "subject": "Data Structures & Algorithms using Java",
+  "code": "DSA-MANUAL-01",
+  "defectsVerified": {
+    "defect1_notificationContrast": true,
+    "defect4_dsaSpecificContent": true,
+    "defect2_modalOpacity": true,
+    "defect5_selectiveRegeneration": true,
+    "defect7_practicalProgrammingQuality": true,
+    "defect8_trackSwitchingPreserved": true,
+    "defect3_materialsActionGraceful": true,
+    "defect6_errorNotificationUX": true
+  },
+  "consoleErrors": []
+}

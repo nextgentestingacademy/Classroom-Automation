@@ -1,0 +1,31 @@
+{
+  "cProgramming": {
+    "theoryHasNoGenericFiller": true,
+    "theoryHasAuthenticC": true,
+    "practicalNoDoubledPrefix": true,
+    "practicalHasHandsOn": true
+  },
+  "javaDsa": {
+    "noJsEcosystemContamination": true,
+    "hasPureJavaDsa": true
+  },
+  "computerNetworks": {
+    "hasNetworkingProcedures": true,
+    "noDoubledPrefix": true
+  },
+  "modalUx": {
+    "deleteConfirmVisible": true,
+    "titleUpdatedVisibly": true,
+    "statusFeedbackProvided": true,
+    "pageReflectsUpdate": true
+  },
+  "materialsGatekeeper": {
+    "hasGatekeeperNotice": true,
+    "hasClearActionPrompt": true
+  },
+  "approvalWorkflow": {
+    "trackSwitchingPreserved": true,
+    "approvedStatus": true
+  },
+  "consoleErrors": []
+}

@@ -1,0 +1,145 @@
+{
+  "serverUrl": "http://localhost:3000",
+  "passedCount": 20,
+  "totalScenarios": 20,
+  "consoleErrors": [],
+  "pageErrors": [],
+  "networkErrors": [
+    "GET http://localhost:3000/dashboard?_rsc=13k6d - net::ERR_ABORTED",
+    "GET http://localhost:3000/dashboard?_rsc=1p9ul - net::ERR_ABORTED",
+    "POST http://localhost:3000/faculty/subjects/sub-dev-c/curriculum - net::ERR_ABORTED",
+    "GET http://localhost:3000/faculty/subjects/sub-dev-photo/curriculum?_rsc=16gtl - net::ERR_ABORTED",
+    "POST http://localhost:3000/faculty/subjects/sub-dev-french/curriculum - net::ERR_ABORTED",
+    "POST http://localhost:3000/faculty/subjects/sub-dev-c/curriculum - net::ERR_ABORTED",
+    "POST http://localhost:3000/faculty/subjects/sub-dev-c/curriculum - net::ERR_ABORTED",
+    "POST http://localhost:3000/faculty/subjects/sub-dev-c/curriculum - net::ERR_ABORTED",
+    "POST http://localhost:3000/faculty/subjects/sub-dev-photo/curriculum - net::ERR_ABORTED",
+    "POST http://localhost:3000/faculty/subjects/sub-dev-photo/curriculum - net::ERR_ABORTED",
+    "POST http://localhost:3000/faculty/subjects/sub-dev-photo/curriculum - net::ERR_ABORTED",
+    "POST http://localhost:3000/faculty/subjects/sub-dev-photo/curriculum - net::ERR_ABORTED",
+    "POST http://localhost:3000/faculty/subjects/sub-dev-photo/curriculum - net::ERR_ABORTED",
+    "GET http://localhost:3000/faculty/subjects/sub-dev-c/curriculum?_rsc=16gtl - net::ERR_ABORTED"
+  ],
+  "scenarios": [
+    {
+      "id": 1,
+      "title": "Overview / Subject Manager / Curriculum & Sessions navigation",
+      "passed": true,
+      "details": "Faculty overview, subjects table, and curriculum hub loaded cleanly"
+    },
+    {
+      "id": 2,
+      "title": "Art of Programming using C theory curriculum",
+      "passed": true,
+      "details": "15-session C syllabus generated with authentic procedural concepts"
+    },
+    {
+      "id": 3,
+      "title": "Digital Photography theory/practical curriculum",
+      "passed": true,
+      "details": "Practical photography curriculum with authentic photographic terminology"
+    },
+    {
+      "id": 4,
+      "title": "French for Beginners curriculum",
+      "passed": true,
+      "details": "French curriculum generated with authentic linguistic topics"
+    },
+    {
+      "id": 5,
+      "title": "Edit Session readability",
+      "passed": true,
+      "details": "Modal inputs, objectives, topics, subtopics, and buttons clearly visible with accessible IDs"
+    },
+    {
+      "id": 6,
+      "title": "Edit Session -> Cancel",
+      "passed": true,
+      "details": "Cancel closed modal cleanly without leaking unapplied draft (Tree title: \"Introduction to Programming and C Language\")"
+    },
+    {
+      "id": 7,
+      "title": "Edit Session -> Apply Changes -> Refresh",
+      "passed": true,
+      "details": "Applied changes successfully persisted across browser refresh (Title: \"Applied Persisted Title - Modular Programming in C\")"
+    },
+    {
+      "id": 8,
+      "title": "Edit Session -> change content -> Refresh WITHOUT Apply",
+      "passed": true,
+      "details": "Unapplied changes discarded on browser reload; persisted content preserved intact"
+    },
+    {
+      "id": 9,
+      "title": "Delete confirmation",
+      "passed": true,
+      "details": "Delete action intercepted by confirmation dialog; cancellation preserves target node"
+    },
+    {
+      "id": 10,
+      "title": "Blank-session rejection",
+      "passed": true,
+      "details": "Client-side validation blocked saving empty session title"
+    },
+    {
+      "id": 11,
+      "title": "Valid C selective regeneration",
+      "passed": true,
+      "details": "Generated authentic C variables & arithmetic concepts (Title: \"C Variables, Fundamental Data Types & Arithmetic Expressions\")"
+    },
+    {
+      "id": 12,
+      "title": "Gibberish rejection",
+      "passed": true,
+      "details": "Gibberish \"tretererert\" rejected with authoritative error; existing session preserved with no fake topics"
+    },
+    {
+      "id": 13,
+      "title": "Digital Photography valid regeneration",
+      "passed": true,
+      "details": "Generated authentic photography concepts: panoramic capture & stitching (Title: \"Lab 1: Panoramic Photography: Movement, Overlap & Image Stitching\")"
+    },
+    {
+      "id": 14,
+      "title": "Cross-domain/unrelated request rejection",
+      "passed": true,
+      "details": "Cross-domain SQL joins instruction in Digital Photography rejected with out-of-scope error"
+    },
+    {
+      "id": 15,
+      "title": "Successful regeneration clears instruction field",
+      "passed": true,
+      "details": "Regeneration instruction input cleared upon success; confirmation notification rendered"
+    },
+    {
+      "id": 16,
+      "title": "Failed regeneration preserves instruction and existing content",
+      "passed": true,
+      "details": "Faulty instruction preserved in input for faculty refinement alongside authoritative error guidance"
+    },
+    {
+      "id": 17,
+      "title": "Theory ↔ Practical navigation persistence",
+      "passed": true,
+      "details": "Track navigation preserved all curriculum sessions intact (15 sessions)"
+    },
+    {
+      "id": 18,
+      "title": "Presenter Script Phase 4B gate",
+      "passed": true,
+      "details": "Graceful Phase 4B release-gate notice card rendered cleanly with return navigation; zero server crash"
+    },
+    {
+      "id": 19,
+      "title": "Materials gate",
+      "passed": true,
+      "details": "Session materials route enforces pre-approval release gate banner with back navigation"
+    },
+    {
+      "id": 20,
+      "title": "Curriculum approval workflow",
+      "passed": true,
+      "details": "Accessible approval dialog verified with quality checks and version finalization"
+    }
+  ]
+}
