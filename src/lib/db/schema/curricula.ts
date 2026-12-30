@@ -308,3 +308,62 @@ export const curriculumLearningOutcomes = pgTable(
 
 export type CurriculumLearningOutcome = typeof curriculumLearningOutcomes.$inferSelect;
 export type NewCurriculumLearningOutcome = typeof curriculumLearningOutcomes.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// 8. Curriculum Quality Reviews (Immutable QA Audit History)
+// ---------------------------------------------------------------------------
+
+export const qualityReviewTriggerEnum = pgEnum('quality_review_trigger', [
+  'AUTOMATIC',
+  'MANUAL',
+  'INITIAL_GENERATION',
+]);
+
+export const qualityReviewStatusEnum = pgEnum('quality_review_status', [
+  'COMPLETED',
+  'FAILED',
+]);
+
+export const curriculumQualityReviews = pgTable(
+  'curriculum_quality_reviews',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    instituteId: uuid('institute_id')
+      .notNull()
+      .references(() => institutes.id, { onDelete: 'cascade' }),
+    subjectId: uuid('subject_id')
+      .notNull()
+      .references(() => subjects.id, { onDelete: 'cascade' }),
+    curriculumId: uuid('curriculum_id')
+      .notNull()
+      .references(() => curricula.id, { onDelete: 'cascade' }),
+    curriculumVersionId: uuid('curriculum_version_id')
+      .notNull()
+      .references(() => curriculumVersions.id, { onDelete: 'cascade' }),
+    curriculumVersionNumber: varchar('curriculum_version_number', { length: 20 }).notNull(),
+    contentHash: varchar('content_hash', { length: 64 }).notNull(),
+    reviewedAt: timestamp('reviewed_at', { withTimezone: true }).defaultNow().notNull(),
+    actorId: uuid('actor_id').references(() => users.id, { onDelete: 'set null' }),
+    trigger: qualityReviewTriggerEnum('trigger').notNull().default('MANUAL'),
+    status: qualityReviewStatusEnum('status').notNull().default('COMPLETED'),
+    deterministicValid: boolean('deterministic_valid').notNull().default(false),
+    deterministicErrors: jsonb('deterministic_errors').notNull().default([]),
+    deterministicWarnings: jsonb('deterministic_warnings').notNull().default([]),
+    errorCount: integer('error_count').notNull().default(0),
+    warningCount: integer('warning_count').notNull().default(0),
+    infoCount: integer('info_count').notNull().default(0),
+    aiAuditStatus: varchar('ai_audit_status', { length: 30 }).notNull().default('NOT_AVAILABLE'),
+    findings: jsonb('findings').notNull().default([]),
+    resolvedFindings: jsonb('resolved_findings').notNull().default([]),
+    errorMessage: text('error_message'),
+    durationMs: integer('duration_ms'),
+  },
+  (table) => [
+    index('idx_quality_reviews_curriculum').on(table.curriculumId, table.reviewedAt),
+    index('idx_quality_reviews_version').on(table.curriculumVersionId, table.reviewedAt),
+    index('idx_quality_reviews_tenant_subject').on(table.instituteId, table.subjectId),
+  ]
+);
+
+export type CurriculumQualityReview = typeof curriculumQualityReviews.$inferSelect;
+export type NewCurriculumQualityReview = typeof curriculumQualityReviews.$inferInsert;

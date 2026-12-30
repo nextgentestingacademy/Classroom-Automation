@@ -1,5 +1,6 @@
 'use server';
 
+import crypto from 'crypto';
 import { validateRegenerationInstruction } from '../curriculum/regeneration-validator';
 import { SelectiveRegenerationEngine } from '../curriculum/selective-regeneration-engine';
 
@@ -9,6 +10,7 @@ import * as schema from '../db/schema';
 import {
   curricula,
   curriculumVersions,
+  curriculumQualityReviews,
   subjects,
   subjectDocuments,
   users,
@@ -25,6 +27,16 @@ import {
   evaluateApprovalReadiness,
 } from '../curriculum/quality-validator';
 import {
+  computeCurriculumContentHash,
+  computeStableFindingId,
+  computeFindingCounts,
+  markFindingsStale,
+  acquireReviewLock,
+  releaseReviewLock,
+  executeQualityReview,
+  resolveGeminiKeyStatus,
+} from '../curriculum/quality-review-service';
+import {
   materializeCurriculumHierarchy,
   calculateNextDraftVersion,
   calculateApprovedVersion,
@@ -32,7 +44,7 @@ import {
   ImmutabilityViolationError,
   ConcurrencyConflictError,
 } from '../curriculum/versioning';
-import { aiClient } from '../ai/client';
+import { aiClient, AiServiceError, resolveTargetModel, sanitizeAiErrorMessage } from '../ai/client';
 import { curriculumGenerationPrompt } from '../ai/prompts/curriculum-generation';
 import { curriculumTransformationPrompt } from '../ai/prompts/curriculum-transformation';
 import { curriculumNormalizationPrompt } from '../ai/prompts/curriculum-normalization';
@@ -42,9 +54,149 @@ import type {
   StructuredCurriculumTree,
   CurriculumModuleItem,
   ValidationSummary,
+  QualityFinding,
+  CurriculumQualityReviewRecord,
+  QualityReviewTrigger,
 } from '../curriculum/types';
 import { logger } from '../logger';
 import { recordAuditLog } from '../audit';
+
+// ---------------------------------------------------------------------------
+// Quality Review Persistence & History Helpers (DB + Dev Store Mirror)
+// ---------------------------------------------------------------------------
+
+function mapDbReviewToRecord(row: any): CurriculumQualityReviewRecord {
+  return {
+    id: row.id,
+    instituteId: row.instituteId,
+    subjectId: row.subjectId,
+    curriculumId: row.curriculumId,
+    curriculumVersionId: row.curriculumVersionId,
+    curriculumVersionNumber: row.curriculumVersionNumber,
+    contentHash: row.contentHash,
+    reviewedAt:
+      row.reviewedAt instanceof Date ? row.reviewedAt.toISOString() : String(row.reviewedAt),
+    actorId: row.actorId || '',
+    trigger: row.trigger as QualityReviewTrigger,
+    status: row.status as 'COMPLETED' | 'FAILED',
+    deterministicValid: Boolean(row.deterministicValid),
+    deterministicErrors: (row.deterministicErrors as string[]) || [],
+    deterministicWarnings: (row.deterministicWarnings as string[]) || [],
+    errorCount: Number(row.errorCount || 0),
+    warningCount: Number(row.warningCount || 0),
+    infoCount: Number(row.infoCount || 0),
+    aiAuditStatus: (row.aiAuditStatus || 'NOT_AVAILABLE') as
+      | 'EXECUTED'
+      | 'NOT_AVAILABLE'
+      | 'SKIPPED_MOCK',
+    findings: (row.findings as QualityFinding[]) || [],
+    resolvedFindings: (row.resolvedFindings as QualityFinding[]) || [],
+    errorMessage: row.errorMessage || undefined,
+    durationMs: row.durationMs ?? undefined,
+  };
+}
+
+async function persistQualityReviewRecord(
+  record: CurriculumQualityReviewRecord,
+  useDevStoreOnly = false
+): Promise<void> {
+  if (!useDevStoreOnly) {
+    try {
+      await db.insert(curriculumQualityReviews).values({
+        id: record.id,
+        instituteId: record.instituteId!,
+        subjectId: record.subjectId,
+        curriculumId: record.curriculumId,
+        curriculumVersionId: record.curriculumVersionId,
+        curriculumVersionNumber: record.curriculumVersionNumber,
+        contentHash: record.contentHash,
+        reviewedAt: new Date(record.reviewedAt),
+        actorId: record.actorId || null,
+        trigger: record.trigger,
+        status: record.status,
+        deterministicValid: record.deterministicValid,
+        deterministicErrors: record.deterministicErrors,
+        deterministicWarnings: record.deterministicWarnings,
+        errorCount: record.errorCount,
+        warningCount: record.warningCount,
+        infoCount: record.infoCount,
+        aiAuditStatus: record.aiAuditStatus,
+        findings: record.findings,
+        resolvedFindings: record.resolvedFindings,
+        errorMessage: record.errorMessage || null,
+        durationMs: record.durationMs ?? null,
+      });
+
+      await recordAuditLog({
+        instituteId: record.instituteId,
+        actorId: record.actorId,
+        action:
+          record.status === 'COMPLETED'
+            ? 'CURRICULUM_QUALITY_REVIEWED'
+            : 'CURRICULUM_QUALITY_REVIEW_FAILED',
+        entityType: 'curriculum_quality_reviews',
+        entityId: record.id,
+        payloadAfter: {
+          subjectId: record.subjectId,
+          curriculumId: record.curriculumId,
+          curriculumVersionId: record.curriculumVersionId,
+          curriculumVersionNumber: record.curriculumVersionNumber,
+          contentHash: record.contentHash,
+          trigger: record.trigger,
+          status: record.status,
+          deterministicValid: record.deterministicValid,
+          errorCount: record.errorCount,
+          warningCount: record.warningCount,
+          infoCount: record.infoCount,
+          resolvedCount: record.resolvedFindings.length,
+          aiAuditStatus: record.aiAuditStatus,
+          errorMessage: record.errorMessage,
+        },
+      });
+      return;
+    } catch (dbErr) {
+      if (process.env.NODE_ENV === 'production') {
+        throw dbErr;
+      }
+      logger.warn('Database error saving quality review record; storing in dev store', {
+        reviewId: record.id,
+        error: dbErr,
+      });
+    }
+  }
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { appendDevQualityReview } = await import('../dev/demo-store');
+    appendDevQualityReview(record);
+  }
+}
+
+async function loadQualityReviewHistory(
+  curriculumId: string
+): Promise<CurriculumQualityReviewRecord[]> {
+  const isDevCurriculum =
+    process.env.NODE_ENV !== 'production' && curriculumId.startsWith('dev-curr-');
+  if (!isDevCurriculum) {
+    try {
+      const rows = await db
+        .select()
+        .from(curriculumQualityReviews)
+        .where(eq(curriculumQualityReviews.curriculumId, curriculumId))
+        .orderBy(desc(curriculumQualityReviews.reviewedAt));
+      if (rows && rows.length > 0) {
+        return rows.map(mapDbReviewToRecord);
+      }
+    } catch {
+      // Fallback to dev store below when offline in non-production
+    }
+  }
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { getDevQualityReviews } = await import('../dev/demo-store');
+    return getDevQualityReviews(curriculumId);
+  }
+  return [];
+}
 
 // ---------------------------------------------------------------------------
 // 1. Generate Curriculum Action (Scenarios A, B, C)
@@ -61,6 +213,7 @@ export type GenerateCurriculumResult = {
   code?: string;
   warning?: string;
   isMockFallback?: boolean;
+  reviewHistory?: CurriculumQualityReviewRecord[];
 };
 
 export async function generateCurriculumAction(
@@ -225,8 +378,16 @@ export async function generateCurriculumAction(
     );
     const isMockKey = isPlaceholder;
     const isDevMode = process.env.NODE_ENV !== 'production';
-    const activeModel = !isMockKey ? (process.env.GEMINI_MODEL || 'gemini-3.8-flash') : 'N/A';
+    const activeModel = !isMockKey ? resolveTargetModel(curriculumGenerationPrompt.model) : 'N/A';
+    const timeoutMs = !isMockKey ? aiClient.getTimeoutMs() : 0;
     const generationPath = !isMockKey ? 'LIVE_GEMINI' : 'MOCK_FALLBACK';
+    const workflowStartMs = Date.now();
+    let promptConstructionMs = 0;
+    let apiRequestMs = 0;
+    let responseParseMs = 0;
+    let schemaValidationMs = 0;
+    let qualityValidationMs = 0;
+    let persistenceMs = 0;
 
     // Development-time diagnostic logging (never logs actual key)
     console.log(`GEMINI_API_KEY_PRESENT=${apiKeyPresent}`);
@@ -234,6 +395,7 @@ export async function generateCurriculumAction(
     console.log(`GEMINI_RUNTIME=server`);
     console.log(`GENERATION_PATH=${generationPath}`);
     console.log(`MODEL=${activeModel}`);
+    console.log(`TIMEOUT_MS=${timeoutMs}`);
 
     // AI Generation or Dev Mock Fallback
     let structuredTree: StructuredCurriculumTree;
@@ -269,7 +431,20 @@ export async function generateCurriculumAction(
         };
       }
     } else {
-      let aiResult: { data: any; model: string; promptId: string; promptVersion: string; durationMs: number };
+      let aiResult: {
+        data: any;
+        model: string;
+        promptId: string;
+        promptVersion: string;
+        durationMs: number;
+        timings?: {
+          promptConstructionMs: number;
+          apiRequestMs: number;
+          responseParseMs: number;
+          schemaValidationMs: number;
+          totalMs: number;
+        };
+      };
       try {
         if (decision.scenario === 'SCENARIO_B' && sourceDocumentText) {
           aiResult = await aiClient.executePrompt(curriculumTransformationPrompt, {
@@ -333,6 +508,10 @@ export async function generateCurriculumAction(
         promptId = aiResult.promptId;
         promptVersion = aiResult.promptVersion;
         durationMs = aiResult.durationMs;
+        promptConstructionMs = aiResult.timings?.promptConstructionMs ?? 0;
+        apiRequestMs = aiResult.timings?.apiRequestMs ?? 0;
+        responseParseMs = aiResult.timings?.responseParseMs ?? 0;
+        schemaValidationMs = aiResult.timings?.schemaValidationMs ?? 0;
 
         const rawTree = aiResult.data;
         structuredTree = {
@@ -382,22 +561,44 @@ export async function generateCurriculumAction(
           courseLearningOutcomes: rawTree.courseLearningOutcomes || [],
         };
       } catch (aiErr: any) {
-        let sanitizedError = aiErr?.message || String(aiErr);
-        if (apiKey && apiKey.length > 5) {
-          sanitizedError = sanitizedError.split(apiKey).join('[REDACTED_API_KEY]');
-        }
-        logger.error('Curriculum AI generation error', { error: sanitizedError });
+        const sanitizedError = sanitizeAiErrorMessage(aiErr?.message || String(aiErr), apiKey);
+        const errorCodeMap: Record<string, string> = {
+          API_KEY_MISSING: 'AI_PROVIDER_NOT_CONFIGURED',
+          AUTH_FAILED: 'AI_AUTH_FAILED',
+          RATE_LIMITED: 'AI_RATE_LIMITED',
+          MODEL_UNAVAILABLE: 'AI_MODEL_UNAVAILABLE',
+          TIMEOUT: 'AI_TIMEOUT',
+          INVALID_JSON: 'AI_INVALID_JSON',
+          VALIDATION_FAILED: 'AI_SCHEMA_VALIDATION_FAILED',
+          SERVICE_UNAVAILABLE: 'AI_SERVICE_UNAVAILABLE',
+        };
+        const mappedCode =
+          aiErr instanceof AiServiceError && errorCodeMap[aiErr.code]
+            ? errorCodeMap[aiErr.code]
+            : 'AI_GENERATION_FAILED';
+        logger.error('Curriculum AI generation error', {
+          code: mappedCode,
+          model: activeModel,
+          timeoutMs,
+          totalElapsedMs: Date.now() - workflowStartMs,
+          error: sanitizedError,
+        });
         console.error('GEMINI_CONNECTION_TEST=FAIL');
+        console.error(`AI_ERROR_CODE=${mappedCode}`);
         console.error(`SANITIZED_ERROR: ${sanitizedError}`);
         return {
           success: false,
-          error: `Live Gemini API generation failed: ${sanitizedError}`,
-          code: 'AI_GENERATION_FAILED',
+          error:
+            mappedCode === 'AI_TIMEOUT'
+              ? `Curriculum generation timed out after ${Math.round(timeoutMs / 1000)} seconds. No curriculum was saved — please retry.`
+              : `Live Gemini API generation failed: ${sanitizedError}`,
+          code: mappedCode,
         };
       }
     }
 
     // 1. Run Deterministic Validation
+    const qualityValidationStartMs = Date.now();
     const deterministicResult = validateCurriculumDeterministically({
       curriculum: structuredTree,
       expectedSessionCount: decision.sessionCount,
@@ -451,14 +652,44 @@ export async function generateCurriculumAction(
       }
     }
 
-    // 4. Compute overall approval readiness
-    const validationSummary = evaluateApprovalReadiness(
+    // 4. Compute overall approval readiness & initial review metadata
+    const initialReviewedAt = new Date().toISOString();
+    const initialContentHash = computeCurriculumContentHash(structuredTree);
+    const initialReviewId = crypto.randomUUID();
+    const rawInitialReadiness = evaluateApprovalReadiness(
       deterministicResult,
       [...relevanceResult.findings, ...qualityFindings],
       aiAuditStatus
     );
+    const taggedInitialFindings: QualityFinding[] = rawInitialReadiness.qualityFindings.map((f) => ({
+      ...f,
+      id: f.id || computeStableFindingId(f),
+      status: 'ACTIVE',
+      firstDetectedAt: f.firstDetectedAt || initialReviewedAt,
+    }));
+    const initialCounts = computeFindingCounts(
+      rawInitialReadiness.errors,
+      rawInitialReadiness.warnings,
+      taggedInitialFindings
+    );
+    const validationSummary: ValidationSummary = {
+      ...rawInitialReadiness,
+      qualityFindings: taggedInitialFindings,
+      lastReviewedAt: initialReviewedAt,
+      lastReviewId: initialReviewId,
+      lastReviewTrigger: 'INITIAL_GENERATION',
+      lastReviewStatus: 'COMPLETED',
+      lastReviewContentHash: initialContentHash,
+      currentContentHash: initialContentHash,
+      isStale: false,
+      lastFailedReviewAt: null,
+      lastFailedReviewError: null,
+      reviewHistoryCount: 1,
+    };
+    qualityValidationMs = Date.now() - qualityValidationStartMs;
 
     // 4. Persistence
+    const persistenceStartMs = Date.now();
     const initialVersionNumber = '0.1';
 
     try {
@@ -543,6 +774,48 @@ export async function generateCurriculumAction(
         },
       });
 
+      const initialReviewRecord: CurriculumQualityReviewRecord = {
+        id: initialReviewId,
+        instituteId: subject.instituteId,
+        subjectId: subject.id,
+        curriculumId: curriculumRecord.id,
+        curriculumVersionId: versionRecord.id,
+        curriculumVersionNumber: initialVersionNumber,
+        contentHash: initialContentHash,
+        reviewedAt: initialReviewedAt,
+        actorId: user.id,
+        trigger: 'INITIAL_GENERATION',
+        status: 'COMPLETED',
+        deterministicValid: deterministicResult.valid,
+        deterministicErrors: deterministicResult.errors,
+        deterministicWarnings: deterministicResult.warnings,
+        errorCount: initialCounts.errorCount,
+        warningCount: initialCounts.warningCount,
+        infoCount: initialCounts.infoCount,
+        aiAuditStatus,
+        findings: taggedInitialFindings,
+        resolvedFindings: [],
+        durationMs: qualityValidationMs,
+      };
+      await persistQualityReviewRecord(initialReviewRecord, false);
+
+      persistenceMs = Date.now() - persistenceStartMs;
+      logger.info('Curriculum generation workflow timings', {
+        subjectId,
+        trackType,
+        generationPath,
+        model: aiModel,
+        timeoutMs,
+        promptConstructionMs,
+        apiRequestMs,
+        responseParseMs,
+        schemaValidationMs,
+        qualityValidationMs,
+        persistenceMs,
+        totalDurationMs: Date.now() - workflowStartMs,
+        persistedTo: 'database',
+      });
+
       return {
         success: true,
         curriculumId: curriculumRecord.id,
@@ -552,6 +825,7 @@ export async function generateCurriculumAction(
         tree: structuredTree,
         warning: warningNotice,
         isMockFallback: isMockKey,
+        reviewHistory: [initialReviewRecord],
       };
     } catch (dbPersistErr) {
       if (process.env.NODE_ENV !== 'production') {
@@ -601,6 +875,48 @@ export async function generateCurriculumAction(
           decision,
         });
 
+        const initialDevReviewRecord: CurriculumQualityReviewRecord = {
+          id: initialReviewId,
+          instituteId: subject.instituteId,
+          subjectId: subject.id,
+          curriculumId,
+          curriculumVersionId: versionId,
+          curriculumVersionNumber: initialVersionNumber,
+          contentHash: initialContentHash,
+          reviewedAt: initialReviewedAt,
+          actorId: user.id,
+          trigger: 'INITIAL_GENERATION',
+          status: 'COMPLETED',
+          deterministicValid: deterministicResult.valid,
+          deterministicErrors: deterministicResult.errors,
+          deterministicWarnings: deterministicResult.warnings,
+          errorCount: initialCounts.errorCount,
+          warningCount: initialCounts.warningCount,
+          infoCount: initialCounts.infoCount,
+          aiAuditStatus,
+          findings: taggedInitialFindings,
+          resolvedFindings: [],
+          durationMs: qualityValidationMs,
+        };
+        await persistQualityReviewRecord(initialDevReviewRecord, true);
+
+        persistenceMs = Date.now() - persistenceStartMs;
+        logger.info('Curriculum generation workflow timings', {
+          subjectId,
+          trackType,
+          generationPath,
+          model: aiModel,
+          timeoutMs,
+          promptConstructionMs,
+          apiRequestMs,
+          responseParseMs,
+          schemaValidationMs,
+          qualityValidationMs,
+          persistenceMs,
+          totalDurationMs: Date.now() - workflowStartMs,
+          persistedTo: 'dev_store',
+        });
+
         return {
           success: true,
           curriculumId,
@@ -610,6 +926,7 @@ export async function generateCurriculumAction(
           tree: structuredTree,
           warning: warningNotice,
           isMockFallback: isMockKey,
+          reviewHistory: [initialDevReviewRecord],
         };
       }
       throw dbPersistErr;
@@ -628,36 +945,423 @@ export async function generateCurriculumAction(
 // 2. Update Curriculum Draft Action (Faculty Interactive Editing)
 // ---------------------------------------------------------------------------
 
-export async function updateCurriculumDraftAction(
-  versionId: string,
-  updatedTree: StructuredCurriculumTree
-): Promise<{
+export type QualityReviewActionResult = {
   success: boolean;
-  versionNumber: string;
-  summary: ValidationSummary;
+  reviewRecord?: CurriculumQualityReviewRecord;
+  summary?: ValidationSummary;
+  reviewHistory?: CurriculumQualityReviewRecord[];
   error?: string;
   code?: string;
-}> {
-  const user = await assertAuthenticatedUser();
-  assertRole(user, ['FACULTY', 'INSTITUTE_ADMIN', 'SUPER_ADMIN']);
+  stale?: boolean;
+};
 
-  try {
-    let version: any = null;
+/**
+ * Shared internal quality review runner used by both automatic post-edit revalidation
+ * and manual "Re-run Quality Review".
+ * Strictly read-only on curriculum content: never mutates sessions, topics, objectives,
+ * durations, ordering, or approval status.
+ */
+async function runQualityReviewInternal(
+  versionId: string,
+  trigger: QualityReviewTrigger,
+  user: { id: string; instituteId: string; role: string }
+): Promise<QualityReviewActionResult> {
+  // 1. Load latest persisted curriculum version (DB first, dev store fallback in non-production)
+  let sourceMode: 'database' | 'dev_store' = 'database';
+  let version: any = null;
+  let curriculum: any = null;
+  let subject: any = null;
+  const isDevVersion =
+    process.env.NODE_ENV !== 'production' && versionId.startsWith('dev-ver-');
+
+  if (!isDevVersion) {
     try {
       const [v] = await db
         .select()
         .from(curriculumVersions)
         .where(eq(curriculumVersions.id, versionId));
-      version = v;
+      if (v) {
+        version = v;
+        const [c] = await db
+          .select()
+          .from(curricula)
+          .where(eq(curricula.id, v.curriculumId));
+        curriculum = c;
+        if (c) {
+          const [s] = await db
+            .select()
+            .from(subjects)
+            .where(eq(subjects.id, c.subjectId));
+          subject = s;
+        }
+      }
     } catch (dbErr) {
-      logger.warn('Database error fetching curriculum version', { versionId, error: dbErr });
+      logger.warn('Database error loading curriculum version for quality review', {
+        versionId,
+        error: dbErr,
+      });
+    }
+  }
+
+  if ((!version || !curriculum || !subject) && process.env.NODE_ENV !== 'production') {
+    const { getDevCurriculumVersionById } = await import('../dev/demo-store');
+    const devData = getDevCurriculumVersionById(versionId);
+    if (devData) {
+      sourceMode = 'dev_store';
+      version = devData.version;
+      curriculum = devData.curriculum;
+      subject = devData.subject;
+    }
+  }
+
+  if (!version || !curriculum) {
+    return {
+      success: false,
+      error: 'Curriculum version not found.',
+      code: 'VERSION_NOT_FOUND',
+    };
+  }
+
+  if (!subject) {
+    return {
+      success: false,
+      error: 'Subject not found for curriculum quality review.',
+      code: 'SUBJECT_NOT_FOUND',
+    };
+  }
+
+  assertTenant(user as any, subject.instituteId);
+
+  // 2. Duplicate/Concurrent Review Prevention Lock
+  const lockKey = curriculum.id;
+  const lockToken = acquireReviewLock(lockKey);
+  if (!lockToken) {
+    return {
+      success: false,
+      error: 'A quality review is already running for this curriculum. Please wait for it to finish.',
+      code: 'REVIEW_ALREADY_IN_PROGRESS',
+    };
+  }
+
+  try {
+    const targetVersionNumber = version.versionNumber;
+    const targetTree = version.structureSnapshot as StructuredCurriculumTree;
+    const targetContentHash = computeCurriculumContentHash(targetTree);
+    const trackType = curriculum.type as CurriculumTrackType;
+
+    const priorHistory = await loadQualityReviewHistory(curriculum.id);
+    const lastCompletedReview = priorHistory.find((r) => r.status === 'COMPLETED');
+    const previousSummary = (version.validationFindings || {}) as ValidationSummary;
+    const previousFindings: QualityFinding[] =
+      lastCompletedReview?.findings || previousSummary.qualityFindings || [];
+
+    const expectedSessions =
+      trackType === 'THEORY'
+        ? subject.theorySessionsCount ?? targetTree.totalSessions
+        : subject.practicalSessionsCount ?? targetTree.totalSessions;
+    const expectedHours =
+      trackType === 'THEORY'
+        ? Number(subject.theoryHoursPerSession ?? targetTree.hoursPerSession)
+        : Number(subject.practicalHoursPerSession ?? targetTree.hoursPerSession);
+
+    const { apiKey, isMockKey } = resolveGeminiKeyStatus();
+
+    const outcome = await executeQualityReview({
+      subjectId: subject.id,
+      subjectName: subject.name,
+      subjectDescription: subject.description,
+      instituteId: subject.instituteId,
+      curriculumId: curriculum.id,
+      curriculumVersionId: version.id,
+      curriculumVersionNumber: targetVersionNumber,
+      trackType,
+      expectedSessionCount: expectedSessions,
+      expectedHoursPerSession: expectedHours,
+      expectedTotalHours: expectedSessions * expectedHours,
+      technologyContext: {
+        assessmentType: subject.practicalAssessmentType,
+        toolPlatform: subject.toolPlatform,
+        programmingLanguage: subject.programmingLanguage,
+      },
+      tree: targetTree,
+      previousFindings,
+      actorId: user.id,
+      trigger,
+      isMockKey,
+      apiKey,
+      priorHistoryCount: priorHistory.length,
+    });
+
+    // 3. Optimistic Concurrency Re-Check: Ensure curriculum wasn't modified while review ran
+    let latestVersion: any = version;
+    if (sourceMode === 'database') {
+      try {
+        const [lv] = await db
+          .select()
+          .from(curriculumVersions)
+          .where(eq(curriculumVersions.id, versionId));
+        if (lv) latestVersion = lv;
+      } catch {
+        // Keep snapshot if transient check fails
+      }
+    } else if (process.env.NODE_ENV !== 'production') {
+      const { getDevCurriculumVersionById } = await import('../dev/demo-store');
+      const devLatest = getDevCurriculumVersionById(versionId);
+      if (devLatest) latestVersion = devLatest.version;
+    }
+
+    const latestContentHash = computeCurriculumContentHash(
+      (latestVersion.structureSnapshot || targetTree) as StructuredCurriculumTree
+    );
+
+    const wasConcurrentlyEdited =
+      latestVersion.versionNumber !== targetVersionNumber ||
+      latestContentHash !== targetContentHash;
+
+    // Always persist the immutable review record (tagged with the exact version/hash evaluated)
+    await persistQualityReviewRecord(outcome.record, sourceMode === 'dev_store');
+    const updatedHistory = await loadQualityReviewHistory(curriculum.id);
+
+    if (wasConcurrentlyEdited) {
+      logger.warn('Curriculum modified while quality review was running; discarding summary overwrite', {
+        versionId,
+        evaluatedVersion: targetVersionNumber,
+        latestVersion: latestVersion.versionNumber,
+      });
+      return {
+        success: false,
+        reviewRecord: outcome.record,
+        reviewHistory: updatedHistory,
+        stale: true,
+        error:
+          'The curriculum was edited while the quality review was running. Your latest edits are preserved — please re-run Quality Review to validate the updated version.',
+        code: 'CONCURRENT_CURRICULUM_EDIT',
+      };
+    }
+
+    if (!outcome.success || !outcome.summary) {
+      // Preserve last successful review data; record only the failed attempt metadata
+      const existingSummary = (latestVersion.validationFindings || {}) as ValidationSummary;
+      const failedMetaSummary: ValidationSummary = {
+        ...existingSummary,
+        deterministicValid: existingSummary.deterministicValid ?? outcome.record.deterministicValid,
+        errors: existingSummary.errors ?? outcome.record.deterministicErrors,
+        warnings: existingSummary.warnings ?? outcome.record.deterministicWarnings,
+        qualityFindings: markFindingsStale(existingSummary.qualityFindings || []),
+        canApprove: existingSummary.canApprove ?? false,
+        lastReviewStatus: 'FAILED',
+        lastFailedReviewAt: outcome.record.reviewedAt,
+        lastFailedReviewError: outcome.record.errorMessage || 'Quality review failed.',
+        currentContentHash: latestContentHash,
+        isStale: true,
+        reviewHistoryCount: updatedHistory.length,
+      };
+
+      if (sourceMode === 'database') {
+        await db
+          .update(curriculumVersions)
+          .set({
+            validationFindings: failedMetaSummary,
+            updatedAt: new Date(),
+          })
+          .where(eq(curriculumVersions.id, versionId));
+      } else if (process.env.NODE_ENV !== 'production') {
+        const { updateDevCurriculumValidationSummary } = await import('../dev/demo-store');
+        updateDevCurriculumValidationSummary(versionId, failedMetaSummary);
+      }
+
+      return {
+        success: false,
+        reviewRecord: outcome.record,
+        summary: failedMetaSummary,
+        reviewHistory: updatedHistory,
+        error:
+          outcome.error ||
+          'Quality review could not be completed. Your curriculum changes have been preserved. Please retry.',
+        code: 'QUALITY_REVIEW_FAILED',
+      };
+    }
+
+    const finalSummary: ValidationSummary = {
+      ...outcome.summary,
+      reviewHistoryCount: updatedHistory.length,
+    };
+
+    // Persist ONLY validationFindings (never touch structureSnapshot, sessions, durations, or versionNumber!)
+    if (sourceMode === 'database') {
+      await db
+        .update(curriculumVersions)
+        .set({
+          validationFindings: finalSummary,
+          updatedAt: new Date(),
+        })
+        .where(eq(curriculumVersions.id, versionId));
+    } else if (process.env.NODE_ENV !== 'production') {
+      const { updateDevCurriculumValidationSummary } = await import('../dev/demo-store');
+      updateDevCurriculumValidationSummary(versionId, finalSummary);
+    }
+
+    return {
+      success: true,
+      reviewRecord: outcome.record,
+      summary: finalSummary,
+      reviewHistory: updatedHistory,
+    };
+  } finally {
+    releaseReviewLock(lockKey, lockToken);
+  }
+}
+
+/**
+ * Manual "Re-run Quality Review" Server Action.
+ */
+export async function rerunQualityReviewAction(
+  versionId: string,
+  trigger: QualityReviewTrigger = 'MANUAL'
+): Promise<QualityReviewActionResult> {
+  const user = await assertAuthenticatedUser();
+  assertRole(user, ['FACULTY', 'INSTITUTE_ADMIN', 'SUPER_ADMIN']);
+  return runQualityReviewInternal(versionId, trigger, user);
+}
+
+/**
+ * Retrieves immutable quality review audit history for a curriculum (tenant-scoped).
+ */
+export async function getQualityReviewHistoryAction(
+  curriculumId: string
+): Promise<{
+  success: boolean;
+  reviews: CurriculumQualityReviewRecord[];
+  error?: string;
+}> {
+  const user = await assertAuthenticatedUser();
+  assertRole(user, ['FACULTY', 'INSTITUTE_ADMIN', 'SUPER_ADMIN']);
+
+  try {
+    let instituteId: string | null = null;
+    const isDevCurriculum =
+      process.env.NODE_ENV !== 'production' && curriculumId.startsWith('dev-curr-');
+    if (!isDevCurriculum) {
+      try {
+        const [curr] = await db
+          .select()
+          .from(curricula)
+          .where(eq(curricula.id, curriculumId));
+        if (curr) instituteId = curr.instituteId;
+      } catch {
+        // DB offline in dev mode
+      }
+    }
+
+    if (!instituteId && process.env.NODE_ENV !== 'production') {
+      const { getDevQualityReviews } = await import('../dev/demo-store');
+      const devReviews = getDevQualityReviews(curriculumId);
+      if (devReviews.length > 0 && devReviews[0].instituteId) {
+        assertTenant(user, devReviews[0].instituteId);
+      }
+      return { success: true, reviews: devReviews };
+    }
+
+    if (instituteId) {
+      assertTenant(user, instituteId);
+    }
+
+    const reviews = await loadQualityReviewHistory(curriculumId);
+    return { success: true, reviews };
+  } catch (err: any) {
+    logger.error('Failed to retrieve quality review history', { curriculumId, error: err });
+    return {
+      success: false,
+      reviews: [],
+      error: err instanceof Error ? err.message : 'Unable to load quality review history.',
+    };
+  }
+}
+
+export async function updateCurriculumDraftAction(
+  versionId: string,
+  updatedTree: StructuredCurriculumTree,
+  options?: { autoRevalidate?: boolean }
+): Promise<{
+  success: boolean;
+  versionNumber: string;
+  summary: ValidationSummary;
+  reviewRecord?: CurriculumQualityReviewRecord;
+  reviewHistory?: CurriculumQualityReviewRecord[];
+  autoRevalidated?: boolean;
+  reviewError?: string;
+  error?: string;
+  code?: string;
+}> {
+  const user = await assertAuthenticatedUser();
+  assertRole(user, ['FACULTY', 'INSTITUTE_ADMIN', 'SUPER_ADMIN']);
+  const shouldAutoRevalidate = options?.autoRevalidate !== false;
+
+  try {
+    let version: any = null;
+    const isDevVersion =
+      process.env.NODE_ENV !== 'production' && versionId.startsWith('dev-ver-');
+    if (!isDevVersion) {
+      try {
+        const [v] = await db
+          .select()
+          .from(curriculumVersions)
+          .where(eq(curriculumVersions.id, versionId));
+        version = v;
+      } catch (dbErr) {
+        logger.warn('Database error fetching curriculum version', { versionId, error: dbErr });
+      }
     }
 
     if (!version && process.env.NODE_ENV !== 'production') {
-      const { updateDevCurriculumDraft } = await import('../dev/demo-store');
+      const { updateDevCurriculumDraft, getDevQualityReviews } = await import('../dev/demo-store');
       const devRes = updateDevCurriculumDraft(versionId, updatedTree);
       if (devRes.success) {
-        return devRes as any;
+        let finalSummary = devRes.summary as ValidationSummary;
+        let reviewRecord: CurriculumQualityReviewRecord | undefined;
+        let reviewHistory: CurriculumQualityReviewRecord[] = devRes.curriculumId
+          ? getDevQualityReviews(devRes.curriculumId)
+          : [];
+        let autoRevalidated = false;
+        let reviewError: string | undefined;
+
+        if (shouldAutoRevalidate) {
+          const revRes = await runQualityReviewInternal(versionId, 'AUTOMATIC', user);
+          if (revRes.reviewRecord) reviewRecord = revRes.reviewRecord;
+          if (revRes.reviewHistory) reviewHistory = revRes.reviewHistory;
+          if (revRes.success && revRes.summary) {
+            finalSummary = revRes.summary;
+            autoRevalidated = true;
+          } else {
+            if (revRes.summary) finalSummary = revRes.summary;
+            reviewError = revRes.error;
+          }
+        }
+
+        return {
+          success: true,
+          versionNumber: devRes.versionNumber!,
+          summary: finalSummary,
+          reviewRecord,
+          reviewHistory,
+          autoRevalidated,
+          reviewError,
+        };
+      }
+      if (devRes.error && devRes.error !== 'Version not found in dev store') {
+        return {
+          success: false,
+          versionNumber: '',
+          summary: {
+            deterministicValid: false,
+            errors: [devRes.error],
+            warnings: [],
+            qualityFindings: [],
+            canApprove: false,
+          },
+          error: devRes.error,
+          code: 'VALIDATION_FAILED',
+        };
       }
     }
 
@@ -771,15 +1475,34 @@ export async function updateCurriculumDraftAction(
       version.versionMinor
     );
 
-    const validationSummary: ValidationSummary = {
+    const prevSummary = (version.validationFindings || {}) as ValidationSummary;
+    const staleFindings = markFindingsStale(prevSummary.qualityFindings || []);
+    const currentContentHash = computeCurriculumContentHash(updatedTree);
+
+    // Mark previous review STALE / PENDING_REVALIDATION before persisting edits
+    const staleSummary: ValidationSummary = {
       deterministicValid: deterministicResult.valid,
       errors: deterministicResult.errors,
       warnings: deterministicResult.warnings,
-      qualityFindings: (version.validationFindings as any)?.qualityFindings || [],
-      canApprove: deterministicResult.valid && deterministicResult.errors.length === 0,
+      qualityFindings: staleFindings,
+      canApprove:
+        deterministicResult.valid &&
+        deterministicResult.errors.length === 0 &&
+        !staleFindings.some((f) => f.severity === 'ERROR' && f.category !== 'ENVIRONMENT'),
+      aiAuditStatus: prevSummary.aiAuditStatus,
+      lastReviewedAt: prevSummary.lastReviewedAt ?? null,
+      lastReviewId: prevSummary.lastReviewId ?? null,
+      lastReviewTrigger: prevSummary.lastReviewTrigger ?? null,
+      lastReviewStatus: 'PENDING_REVALIDATION',
+      lastReviewContentHash: prevSummary.lastReviewContentHash ?? null,
+      lastFailedReviewAt: prevSummary.lastFailedReviewAt ?? null,
+      lastFailedReviewError: prevSummary.lastFailedReviewError ?? null,
+      currentContentHash,
+      isStale: true,
+      reviewHistoryCount: prevSummary.reviewHistoryCount ?? 0,
     };
 
-    // Update Version Record
+    // Persist faculty edits FIRST so changes are never lost if quality review fails
     await db
       .update(curriculumVersions)
       .set({
@@ -787,7 +1510,7 @@ export async function updateCurriculumDraftAction(
         versionMinor: version.versionMinor + 1,
         status: 'READY_FOR_REVIEW',
         structureSnapshot: updatedTree,
-        validationFindings: validationSummary,
+        validationFindings: staleSummary,
         changeSummary: 'Faculty edited curriculum structure',
         updatedAt: new Date(),
       })
@@ -796,10 +1519,48 @@ export async function updateCurriculumDraftAction(
     // Re-materialize relational hierarchy
     await materializeCurriculumHierarchy(db, versionId, updatedTree);
 
+    await recordAuditLog({
+      instituteId: subject.instituteId,
+      actorId: user.id,
+      action: 'CURRICULUM_DRAFT_UPDATED',
+      entityType: 'curriculum_versions',
+      entityId: versionId,
+      payloadAfter: {
+        subjectId: subject.id,
+        curriculumId: curriculum.id,
+        previousVersionNumber: version.versionNumber,
+        versionNumber: nextVersionNumber,
+        contentHash: currentContentHash,
+      },
+    });
+
+    let finalSummary = staleSummary;
+    let reviewRecord: CurriculumQualityReviewRecord | undefined;
+    let reviewHistory: CurriculumQualityReviewRecord[] = await loadQualityReviewHistory(curriculum.id);
+    let autoRevalidated = false;
+    let reviewError: string | undefined;
+
+    if (shouldAutoRevalidate) {
+      const revRes = await runQualityReviewInternal(versionId, 'AUTOMATIC', user);
+      if (revRes.reviewRecord) reviewRecord = revRes.reviewRecord;
+      if (revRes.reviewHistory) reviewHistory = revRes.reviewHistory;
+      if (revRes.success && revRes.summary) {
+        finalSummary = revRes.summary;
+        autoRevalidated = true;
+      } else {
+        if (revRes.summary) finalSummary = revRes.summary;
+        reviewError = revRes.error;
+      }
+    }
+
     return {
       success: true,
       versionNumber: nextVersionNumber,
-      summary: validationSummary,
+      summary: finalSummary,
+      reviewRecord,
+      reviewHistory,
+      autoRevalidated,
+      reviewError,
     };
   } catch (err: any) {
     logger.error('Error updating curriculum draft', { error: err });
@@ -1284,6 +2045,7 @@ export async function getCurriculumAction(
   currentVersion: typeof curriculumVersions.$inferSelect | null;
   versions: (typeof curriculumVersions.$inferSelect)[];
   decision: ReturnType<typeof determineCurriculumScenario>;
+  reviewHistory?: CurriculumQualityReviewRecord[];
 }> {
   const user = await assertAuthenticatedUser();
   assertRole(user, ['FACULTY', 'INSTITUTE_ADMIN', 'SUPER_ADMIN']);
@@ -1358,11 +2120,14 @@ export async function getCurriculumAction(
       versions[0] ||
       null;
 
+    const reviewHistory = await loadQualityReviewHistory(curriculum.id);
+
     return {
       curriculum,
       currentVersion,
       versions,
       decision,
+      reviewHistory,
     };
   } catch (err) {
     if (process.env.NODE_ENV !== 'production') {

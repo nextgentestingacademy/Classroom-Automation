@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useTransition, useEffect } from 'react';
+import React, { useState, useTransition, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import {
   Sparkles,
@@ -23,6 +23,7 @@ import type {
   StructuredCurriculumTree,
   CurriculumSessionItem,
   ValidationSummary,
+  CurriculumQualityReviewRecord,
 } from '@/lib/curriculum/types';
 import type { CurriculumScenarioDecision } from '@/lib/curriculum/decision';
 import { CurriculumValidationCard } from './curriculum-validation-card';
@@ -35,6 +36,7 @@ import {
   approveCurriculumAction,
   createDraftFromApprovedAction,
   getCurriculumAction,
+  rerunQualityReviewAction,
 } from '@/lib/actions/curriculum';
 
 interface CurriculumWorkspaceProps {
@@ -51,6 +53,7 @@ interface TrackState {
   versions: any[];
   tree: StructuredCurriculumTree | null;
   validationSummary: ValidationSummary | null;
+  reviewHistory: CurriculumQualityReviewRecord[];
 }
 
 export function CurriculumWorkspace({
@@ -74,6 +77,7 @@ export function CurriculumWorkspace({
       versions: initialTheoryData?.versions || [],
       tree: (initialTheoryData?.currentVersion?.structureSnapshot as StructuredCurriculumTree) || null,
       validationSummary: (initialTheoryData?.currentVersion?.validationFindings as ValidationSummary) || null,
+      reviewHistory: (initialTheoryData?.reviewHistory as CurriculumQualityReviewRecord[]) || [],
     },
     PRACTICAL: {
       curriculum: initialPracticalData?.curriculum || null,
@@ -81,6 +85,7 @@ export function CurriculumWorkspace({
       versions: initialPracticalData?.versions || [],
       tree: (initialPracticalData?.currentVersion?.structureSnapshot as StructuredCurriculumTree) || null,
       validationSummary: (initialPracticalData?.currentVersion?.validationFindings as ValidationSummary) || null,
+      reviewHistory: (initialPracticalData?.reviewHistory as CurriculumQualityReviewRecord[]) || [],
     },
   });
 
@@ -92,9 +97,17 @@ export function CurriculumWorkspace({
   const versions = currentTrackState.versions;
   const tree = currentTrackState.tree;
   const validationSummary = currentTrackState.validationSummary;
+  const reviewHistory = currentTrackState.reviewHistory;
 
   // UI state
   const [isGenerating, setIsGenerating] = useState(false);
+  const isGeneratingRef = useRef(false);
+  const [isReviewing, setIsReviewing] = useState(false);
+  const isReviewingRef = useRef(false);
+  const [reviewFeedback, setReviewFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
   const [generationStep, setGenerationStep] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
@@ -115,15 +128,7 @@ export function CurriculumWorkspace({
     }
   }, [successMessage]);
 
-  // Auto-dismiss transient error message after 5 seconds
-  useEffect(() => {
-    if (errorMessage) {
-      const timer = setTimeout(() => {
-        setErrorMessage(null);
-      }, 5000);
-      return () => clearTimeout(timer);
-    }
-  }, [errorMessage]);
+  // Keep error messages (e.g., timeout, auth, quota, validation) visible until dismissed or retried.
 
   // Auto-dismiss transient warning message after 8 seconds
   useEffect(() => {
@@ -146,6 +151,7 @@ export function CurriculumWorkspace({
     setErrorMessage(null);
     setSuccessMessage(null);
     setWarningMessage(null);
+    setReviewFeedback(null);
 
     // If target track has no local curriculum, query server action in case it was generated earlier
     if (!tracksData[newTrack].curriculum && !tracksData[newTrack].tree) {
@@ -161,6 +167,7 @@ export function CurriculumWorkspace({
               versions: latest.versions || [],
               tree: (cv.structureSnapshot as StructuredCurriculumTree) || null,
               validationSummary: (cv.validationFindings as ValidationSummary) || null,
+              reviewHistory: (latest.reviewHistory as CurriculumQualityReviewRecord[]) || [],
             },
           }));
         }
@@ -186,8 +193,11 @@ export function CurriculumWorkspace({
     }
   };
 
-  // 1. Generation Handler
+  // 1. Generation Handler (synchronous ref guard prevents duplicate requests before re-render)
   const handleGenerate = async () => {
+    if (isGeneratingRef.current) {
+      return;
+    }
     if (useReferenceBook) {
       if (!referenceBookName.trim() || !referenceBookAuthor.trim()) {
         setErrorMessage('Both book name and author name are required when reference textbook verification is enabled.');
@@ -195,13 +205,16 @@ export function CurriculumWorkspace({
       }
     }
 
+    isGeneratingRef.current = true;
     setIsGenerating(true);
     setGenerationStep('Analyzing course parameters & syllabus context...');
     setErrorMessage(null);
     setSuccessMessage(null);
 
     try {
-      setGenerationStep(`Invoking Gemini 2.5 Pro for ${activeDecision.scenario}...`);
+      setGenerationStep(
+        `Generating accredited curriculum with Gemini (${activeDecision.scenario}). This may take up to a minute or two — please do not close or refresh this page...`
+      );
       const result = await generateCurriculumAction(subject.id, activeTrack, {
         useReferenceBook,
         referenceBookName: referenceBookName.trim() || undefined,
@@ -217,8 +230,6 @@ export function CurriculumWorkspace({
         !result.summary
       ) {
         setErrorMessage(result.error || 'Curriculum generation failed.');
-        setIsGenerating(false);
-        setGenerationStep(null);
         return;
       }
 
@@ -237,14 +248,16 @@ export function CurriculumWorkspace({
         [activeTrack]: {
           curriculum: { id: result.curriculumId },
           currentVersion: newVersion,
-          tree: result.tree,
-          validationSummary: result.summary,
+          tree: result.tree!,
+          validationSummary: result.summary!,
+          reviewHistory: result.reviewHistory || [],
           versions: [
             newVersion,
             ...(prev[activeTrack].versions || []).filter((v) => v.id !== result.versionId),
           ],
         },
       }));
+      setReviewFeedback(null);
 
       if (result.warning || result.isMockFallback) {
         setWarningMessage(
@@ -259,16 +272,16 @@ export function CurriculumWorkspace({
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Generation failed.');
     } finally {
+      isGeneratingRef.current = false;
       setIsGenerating(false);
       setGenerationStep(null);
     }
   };
 
-  // 2. Session Edit Save Handler
+  // 2. Session Edit Save Handler (with automatic post-edit quality revalidation)
   const handleSaveSession = async (updatedSession: CurriculumSessionItem) => {
     if (!tree || !currentVersion) return;
 
-    // Update session in in-memory tree
     const updatedModules = tree.modules.map((mod) => ({
       ...mod,
       sessions: mod.sessions.map((s) =>
@@ -282,6 +295,9 @@ export function CurriculumWorkspace({
     };
 
     setErrorMessage(null);
+    setReviewFeedback(null);
+    isReviewingRef.current = true;
+    setIsReviewing(true);
 
     try {
       const res = await updateCurriculumDraftAction(currentVersion.id, updatedTree);
@@ -304,6 +320,7 @@ export function CurriculumWorkspace({
             tree: updatedTree,
             currentVersion: updatedVersion,
             validationSummary: res.summary,
+            reviewHistory: res.reviewHistory || prev[activeTrack].reviewHistory,
             versions: prev[activeTrack].versions.map((v) =>
               v.id === updatedVersion.id ? updatedVersion : v
             ),
@@ -311,9 +328,111 @@ export function CurriculumWorkspace({
         };
       });
 
-      setSuccessMessage(`Changes saved and validated (New Draft ${res.versionNumber}).`);
+      if (res.autoRevalidated) {
+        setSuccessMessage(`Changes saved (Draft v${res.versionNumber}) and quality review completed.`);
+        setReviewFeedback({
+          type: 'success',
+          message: 'Quality review completed successfully.',
+        });
+      } else if (res.reviewError) {
+        setWarningMessage(
+          `Changes saved (Draft v${res.versionNumber}), but automatic quality revalidation could not complete.`
+        );
+        setReviewFeedback({
+          type: 'error',
+          message:
+            res.reviewError ||
+            'Quality review could not be completed. Your curriculum changes have been preserved. Please retry.',
+        });
+      } else {
+        setSuccessMessage(`Changes saved (New Draft v${res.versionNumber}).`);
+      }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to save changes.');
+    } finally {
+      isReviewingRef.current = false;
+      setIsReviewing(false);
+    }
+  };
+
+  // 2b. Manual Re-run Quality Review Handler (duplicate-request guarded)
+  const handleRerunQualityReview = async () => {
+    if (!currentVersion || isReviewingRef.current) return;
+
+    isReviewingRef.current = true;
+    setIsReviewing(true);
+    setReviewFeedback(null);
+    setErrorMessage(null);
+
+    try {
+      const res = await rerunQualityReviewAction(currentVersion.id, 'MANUAL');
+
+      if (res.reviewHistory) {
+        setTracksData((prev) => ({
+          ...prev,
+          [activeTrack]: {
+            ...prev[activeTrack],
+            reviewHistory: res.reviewHistory!,
+          },
+        }));
+      }
+
+      if (!res.success || !res.summary) {
+        if (res.summary) {
+          setTracksData((prev) => ({
+            ...prev,
+            [activeTrack]: {
+              ...prev[activeTrack],
+              validationSummary: res.summary!,
+              currentVersion: prev[activeTrack].currentVersion
+                ? { ...prev[activeTrack].currentVersion, validationFindings: res.summary }
+                : prev[activeTrack].currentVersion,
+            },
+          }));
+        }
+        setReviewFeedback({
+          type: 'error',
+          message:
+            res.error ||
+            'Quality review could not be completed. Your curriculum changes have been preserved. Please retry.',
+        });
+        return;
+      }
+
+      setTracksData((prev) => {
+        const updatedVersion = prev[activeTrack].currentVersion
+          ? {
+              ...prev[activeTrack].currentVersion,
+              validationFindings: res.summary,
+            }
+          : prev[activeTrack].currentVersion;
+        return {
+          ...prev,
+          [activeTrack]: {
+            ...prev[activeTrack],
+            currentVersion: updatedVersion,
+            validationSummary: res.summary!,
+            reviewHistory: res.reviewHistory || prev[activeTrack].reviewHistory,
+            versions: prev[activeTrack].versions.map((v) =>
+              updatedVersion && v.id === updatedVersion.id ? updatedVersion : v
+            ),
+          },
+        };
+      });
+
+      setReviewFeedback({
+        type: 'success',
+        message: 'Quality review completed successfully.',
+      });
+    } catch {
+      setReviewFeedback({
+        type: 'error',
+        message:
+          'Quality review could not be completed. Your curriculum changes have been preserved. Please retry.',
+      });
+    } finally {
+      isReviewingRef.current = false;
+      setIsReviewing(false);
     }
   };
 
@@ -433,7 +552,12 @@ export function CurriculumWorkspace({
           {tree && !isCurrentVersionApproved && (
             <button
               onClick={() => setIsApprovalOpen(true)}
-              disabled={!validationSummary?.canApprove}
+              disabled={
+                !validationSummary?.canApprove ||
+                isReviewing ||
+                Boolean(validationSummary?.isStale) ||
+                validationSummary?.lastReviewStatus === 'FAILED'
+              }
               className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1.5 shadow-sm transition-all"
             >
               <CheckCircle2 className="h-4 w-4" />
@@ -713,10 +837,28 @@ export function CurriculumWorkspace({
       )}
 
       {/* Main Content Area */}
-      {!isGenerating && tree && validationSummary && (
+      {!isGenerating && tree && (
         <>
-          {/* Validation & Findings Panel */}
-          <CurriculumValidationCard validationSummary={validationSummary} />
+          {/* Validation & Findings Panel (renders Never Reviewed state when unreviewed) */}
+          <CurriculumValidationCard
+            validationSummary={
+              validationSummary || {
+                deterministicValid: true,
+                errors: [],
+                warnings: [],
+                qualityFindings: [],
+                canApprove: false,
+                lastReviewedAt: null,
+                lastReviewStatus: 'NEVER_REVIEWED',
+                isStale: false,
+              }
+            }
+            reviewHistory={reviewHistory}
+            isReviewing={isReviewing}
+            reviewFeedback={reviewFeedback}
+            onRerunReview={handleRerunQualityReview}
+            onDismissFeedback={() => setReviewFeedback(null)}
+          />
 
           {/* Hierarchical Curriculum Tree */}
           <CurriculumTreeViewer
@@ -742,9 +884,10 @@ export function CurriculumWorkspace({
           </div>
           <button
             onClick={handleGenerate}
-            className="px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 shadow-sm transition-all"
+            disabled={isGenerating}
+            className="px-4 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed shadow-sm transition-all"
           >
-            Generate {activeTrack.toLowerCase()} curriculum
+            {isGenerating ? 'Generating...' : `Generate ${activeTrack.toLowerCase()} curriculum`}
           </button>
         </div>
       )}

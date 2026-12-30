@@ -12,6 +12,14 @@ export interface PromptDefinition<TInput, TOutput> {
   buildPrompt: (input: TInput) => string;
 }
 
+export interface PromptExecutionTimings {
+  promptConstructionMs: number;
+  apiRequestMs: number;
+  responseParseMs: number;
+  schemaValidationMs: number;
+  totalMs: number;
+}
+
 export interface PromptExecutionResult<TOutput> {
   data: TOutput;
   rawText: string;
@@ -20,6 +28,7 @@ export interface PromptExecutionResult<TOutput> {
   promptVersion: string;
   durationMs: number;
   attempts: number;
+  timings?: PromptExecutionTimings;
 }
 
 export interface AiClientOptions {

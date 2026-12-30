@@ -38,6 +38,9 @@ export function formatCurriculumForAudit(curriculum: StructuredCurriculumTree): 
       if (s.prerequisites && s.prerequisites.length > 0) {
         lines.push(`    Prerequisites: ${s.prerequisites.join(', ')}`);
       }
+      if (s.pedagogicalNotes && s.pedagogicalNotes.trim().length > 0) {
+        lines.push(`    Pedagogical Notes: ${s.pedagogicalNotes.trim()}`);
+      }
       if (s.learningObjectives && s.learningObjectives.length > 0) {
         lines.push(`    Objectives: ${s.learningObjectives.join('; ')}`);
       }

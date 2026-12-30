@@ -24,15 +24,27 @@ import type {
   CurriculumModuleItem,
   CurriculumSessionItem,
   StructuredCurriculumTree,
+  CurriculumQualityReviewRecord,
+  ValidationSummary,
 } from '../curriculum/types';
 import { analyzeSubjectDomain } from '../curriculum/domain-analyzer';
+import { validateCurriculumDeterministically } from '../curriculum/deterministic-validator';
+import {
+  computeCurriculumContentHash,
+  markFindingsStale,
+} from '../curriculum/quality-review-service';
 
 // Use global singleton across development HMR reloads
 const g = global as unknown as {
   _devSubjects?: Map<string, any>;
   _devCurricula?: Map<string, any>;
   _devDocuments?: Map<string, any[]>;
+  _devQualityReviews?: Map<string, CurriculumQualityReviewRecord[]>;
 };
+
+if (!g._devQualityReviews) {
+  g._devQualityReviews = new Map<string, CurriculumQualityReviewRecord[]>();
+}
 
 const seededCSubject = {
   id: 'sub-dev-c',
@@ -288,12 +300,85 @@ export function saveDevDocument(subjectId: string, doc: any) {
 }
 
 export function getDevCurriculum(subjectId: string, trackType: string) {
-  return g._devCurricula!.get(`${subjectId}-${trackType}`) || null;
+  const currData = g._devCurricula!.get(`${subjectId}-${trackType}`) || null;
+  if (!currData) return null;
+  const reviewHistory = currData.curriculum?.id
+    ? getDevQualityReviews(currData.curriculum.id)
+    : [];
+  return {
+    ...currData,
+    reviewHistory,
+  };
 }
 
 export function saveDevCurriculum(subjectId: string, trackType: string, payload: any) {
   g._devCurricula!.set(`${subjectId}-${trackType}`, payload);
   return payload;
+}
+
+export function appendDevQualityReview(record: CurriculumQualityReviewRecord): CurriculumQualityReviewRecord {
+  if (!g._devQualityReviews) {
+    g._devQualityReviews = new Map<string, CurriculumQualityReviewRecord[]>();
+  }
+  const existing = g._devQualityReviews.get(record.curriculumId) || [];
+  // Store immutable cloned snapshot (append-only, never overwrite existing records)
+  const frozenCopy: CurriculumQualityReviewRecord = JSON.parse(JSON.stringify(record));
+  g._devQualityReviews.set(record.curriculumId, [...existing, frozenCopy]);
+  return JSON.parse(JSON.stringify(frozenCopy));
+}
+
+export function getDevQualityReviews(curriculumId: string): CurriculumQualityReviewRecord[] {
+  if (!g._devQualityReviews) return [];
+  const list = g._devQualityReviews.get(curriculumId) || [];
+  // Return clones ordered newest-first so callers cannot mutate history
+  return [...list]
+    .sort((a, b) => new Date(b.reviewedAt).getTime() - new Date(a.reviewedAt).getTime())
+    .map((item) => JSON.parse(JSON.stringify(item)));
+}
+
+export function getDevCurriculumVersionById(versionId: string): {
+  curriculum: any;
+  version: any;
+  subject: any;
+  storageKey: string;
+} | null {
+  for (const [key, currData] of g._devCurricula!.entries()) {
+    const v =
+      currData.versions?.find((item: any) => item.id === versionId) ||
+      (currData.currentVersion?.id === versionId ? currData.currentVersion : null);
+    if (v) {
+      const subjectId = currData.curriculum?.subjectId;
+      const subject = subjectId ? g._devSubjects?.get(subjectId) || null : null;
+      return {
+        curriculum: currData.curriculum,
+        version: v,
+        subject,
+        storageKey: key,
+      };
+    }
+  }
+  return null;
+}
+
+export function updateDevCurriculumValidationSummary(
+  versionId: string,
+  summary: ValidationSummary
+): boolean {
+  for (const [key, currData] of g._devCurricula!.entries()) {
+    const v =
+      currData.versions?.find((item: any) => item.id === versionId) ||
+      (currData.currentVersion?.id === versionId ? currData.currentVersion : null);
+    if (v) {
+      v.validationFindings = summary;
+      v.updatedAt = new Date().toISOString();
+      if (currData.currentVersion?.id === versionId) {
+        currData.currentVersion = v;
+      }
+      g._devCurricula!.set(key, currData);
+      return true;
+    }
+  }
+  return false;
 }
 
 export function approveDevCurriculum(versionId: string) {
@@ -370,12 +455,58 @@ export function updateDevCurriculumDraft(versionId: string, updatedTree: Structu
       v.structureSnapshot = updatedTree;
       v.updatedAt = new Date().toISOString();
 
-      const validationSummary = {
-        deterministicValid: true,
-        errors: [] as string[],
-        warnings: [] as string[],
-        qualityFindings: (v.validationFindings as any)?.qualityFindings || [],
-        canApprove: true,
+      const currSubjectId = currData.curriculum?.subjectId;
+      const subject = currSubjectId ? g._devSubjects?.get(currSubjectId) || null : null;
+      const trackType = (currData.curriculum?.type || updatedTree.trackType || 'THEORY') as CurriculumTrackType;
+      const expectedSessions =
+        subject
+          ? trackType === 'THEORY'
+            ? subject.theorySessionsCount ?? updatedTree.totalSessions
+            : subject.practicalSessionsCount ?? updatedTree.totalSessions
+          : updatedTree.totalSessions;
+      const expectedHours =
+        subject
+          ? trackType === 'THEORY'
+            ? Number(subject.theoryHoursPerSession ?? updatedTree.hoursPerSession)
+            : Number(subject.practicalHoursPerSession ?? updatedTree.hoursPerSession)
+          : Number(updatedTree.hoursPerSession);
+
+      const deterministicResult = validateCurriculumDeterministically({
+        curriculum: updatedTree,
+        expectedSessionCount: expectedSessions,
+        expectedHoursPerSession: expectedHours,
+        expectedTotalHours: expectedSessions * expectedHours,
+        trackType,
+      });
+
+      const prevSummary = (v.validationFindings || {}) as ValidationSummary;
+      const prevFindings = prevSummary.qualityFindings || [];
+      const currentContentHash = computeCurriculumContentHash(updatedTree);
+      const staleFindings = markFindingsStale(prevFindings);
+      const historyCount = currData.curriculum?.id
+        ? getDevQualityReviews(currData.curriculum.id).length
+        : prevSummary.reviewHistoryCount ?? 0;
+
+      const validationSummary: ValidationSummary = {
+        deterministicValid: deterministicResult.valid,
+        errors: deterministicResult.errors,
+        warnings: deterministicResult.warnings,
+        qualityFindings: staleFindings,
+        canApprove:
+          deterministicResult.valid &&
+          deterministicResult.errors.length === 0 &&
+          !staleFindings.some((f) => f.severity === 'ERROR' && f.category !== 'ENVIRONMENT'),
+        aiAuditStatus: prevSummary.aiAuditStatus,
+        lastReviewedAt: prevSummary.lastReviewedAt ?? null,
+        lastReviewId: prevSummary.lastReviewId ?? null,
+        lastReviewTrigger: prevSummary.lastReviewTrigger ?? null,
+        lastReviewStatus: 'PENDING_REVALIDATION',
+        lastReviewContentHash: prevSummary.lastReviewContentHash ?? null,
+        lastFailedReviewAt: prevSummary.lastFailedReviewAt ?? null,
+        lastFailedReviewError: prevSummary.lastFailedReviewError ?? null,
+        currentContentHash,
+        isStale: true,
+        reviewHistoryCount: historyCount,
       };
 
       v.validationFindings = validationSummary;
@@ -386,6 +517,10 @@ export function updateDevCurriculumDraft(versionId: string, updatedTree: Structu
         success: true,
         versionNumber: nextVersionNumber,
         summary: validationSummary,
+        curriculumId: currData.curriculum?.id,
+        subjectId: currSubjectId,
+        trackType,
+        previousFindings: prevFindings,
       };
     }
   }

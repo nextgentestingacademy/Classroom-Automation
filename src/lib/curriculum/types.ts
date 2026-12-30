@@ -12,7 +12,20 @@ export type CurriculumStatus =
 
 export type FindingSeverity = 'INFO' | 'WARNING' | 'ERROR';
 
+export type FindingLifecycleStatus = 'ACTIVE' | 'RESOLVED' | 'STALE' | 'SUPERSEDED';
+
+export type QualityReviewTrigger = 'AUTOMATIC' | 'MANUAL' | 'INITIAL_GENERATION';
+
+export type QualityReviewStatus =
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'STALE'
+  | 'PENDING_REVALIDATION'
+  | 'RUNNING'
+  | 'NEVER_REVIEWED';
+
 export interface QualityFinding {
+  id?: string;
   severity: FindingSeverity;
   category:
     | 'PREREQUISITE'
@@ -30,6 +43,34 @@ export interface QualityFinding {
   sessionNumber?: number;
   message: string;
   recommendation?: string;
+  status?: FindingLifecycleStatus;
+  firstDetectedAt?: string;
+  resolvedAt?: string;
+}
+
+export interface CurriculumQualityReviewRecord {
+  id: string;
+  instituteId?: string;
+  subjectId: string;
+  curriculumId: string;
+  curriculumVersionId: string;
+  curriculumVersionNumber: string;
+  contentHash: string;
+  reviewedAt: string; // UTC ISO timestamp
+  actorId: string;
+  trigger: QualityReviewTrigger;
+  status: 'COMPLETED' | 'FAILED';
+  deterministicValid: boolean;
+  deterministicErrors: string[];
+  deterministicWarnings: string[];
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+  aiAuditStatus: 'EXECUTED' | 'NOT_AVAILABLE' | 'SKIPPED_MOCK';
+  findings: QualityFinding[];
+  resolvedFindings: QualityFinding[];
+  errorMessage?: string;
+  durationMs?: number;
 }
 
 export interface DeterministicValidationResult {
@@ -46,6 +87,16 @@ export interface ValidationSummary {
   qualityFindings: QualityFinding[];
   canApprove: boolean;
   aiAuditStatus?: 'EXECUTED' | 'NOT_AVAILABLE' | 'SKIPPED_MOCK';
+  lastReviewedAt?: string | null;
+  lastReviewId?: string | null;
+  lastReviewTrigger?: QualityReviewTrigger | null;
+  lastReviewStatus?: QualityReviewStatus;
+  lastReviewContentHash?: string | null;
+  lastFailedReviewAt?: string | null;
+  lastFailedReviewError?: string | null;
+  currentContentHash?: string | null;
+  isStale?: boolean;
+  reviewHistoryCount?: number;
 }
 
 // ---------------------------------------------------------------------------
